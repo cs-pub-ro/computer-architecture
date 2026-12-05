@@ -61,6 +61,15 @@ module cpu #(
   );
 
   // SPECIAL PURPOSE REGISTERS
+  `ifdef RESET_FILE
+  localparam l_p_pc_reset = 8;
+  localparam l_p_ir_reset = 9;
+  localparam l_p_ma_reset = 10;
+  localparam l_p_fr_reset = 11;
+  localparam l_p_t1_reset = 12;
+  localparam l_p_t2_reset = 13;
+  localparam l_p_ioa_reset = 14;
+  `endif
 
   // instantiate PC register and related connections
   wire                              l_w_pc_oe;
@@ -72,6 +81,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_pc_reset)
+    `endif
   ) l_m_register_program_counter (
     `ifdef DEBUG
     .o_w_disp_out(l_w_pc_disp_out),
@@ -97,6 +110,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_ir_reset)
+    `endif
   ) l_m_register_instruction_register (
     `ifdef DEBUG
     .o_w_disp_out(l_w_ir_disp_out),
@@ -123,6 +140,11 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_fr_reset)
+    `endif
+
   ) l_m_register_flags (
     `ifdef DEBUG
     .o_w_disp_out(l_w_flags_disp_out),
@@ -150,6 +172,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_ma_reset)
+    `endif
   ) l_m_register_memory_address (
     `ifdef DEBUG
     .o_w_disp_out(l_w_ma_disp_out),
@@ -172,6 +198,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_ioa_reset)
+    `endif
   ) l_m_register_input_output_address (
     `ifdef DEBUG
     .o_w_disp_out(l_w_ioa_disp_out),
@@ -194,6 +224,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_t1_reset)
+    `endif
   ) l_m_register_t1 (
     `ifdef DEBUG
     .o_w_disp_out(l_w_t1_disp_out),
@@ -216,6 +250,10 @@ module cpu #(
   `endif
   register #(
     .p_data_width(p_data_width)
+    `ifdef RESET_FILE
+    ,
+    .p_reset_value_index(l_p_t2_reset)
+    `endif
   ) l_m_register_t2 (
     `ifdef DEBUG
     .o_w_disp_out(l_w_t2_disp_out),
