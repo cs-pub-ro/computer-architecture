@@ -105,10 +105,20 @@ reg [(l_p_state_width - 1) : 0] l_r_decoded_store, l_r_decoded_store_next;  // s
 reg l_r_decoded_d, l_r_decoded_d_next;                              // stores decoded direction bit
 reg [0:2] l_r_decoded_rg, l_r_decoded_rg_next;                      // stores decoded REG operand
 
+`ifdef RESET_FILE
+reg [(p_data_width - 1):0] l_r_rst_data [0:15];
+initial begin
+    $readmemh(`RESET_FILE, l_r_rst_data);
+end
+`endif
 // FSM - sequential part 
 always @(posedge i_w_clk or negedge i_w_reset) begin
     if (!i_w_reset) begin
+        `ifdef RESET_FILE
+        l_r_state <= l_r_rst_data[15];
+        `else
         l_r_state <= l_p_state_RESET;
+        `endif
     end else begin
         l_r_state <= l_r_state_next;
         if(l_r_state == l_p_state_DECODE) begin
