@@ -37,9 +37,15 @@ clean_vivado:
 	rm -rf build_project
 	rm -rf .Xil
 
-.PHONY: tui check-tui watch-mem tui_tb.vvp
-%.tui.vvp: %.v tui_tb.v $(OTHER_SOURCES) $(MEMORY_SOURCES)
-	$(COMPILER) $(FLAGS) -DDEBUG -DRESET_FILE='"cd.init"' -s tui_tb -o $@ $^
+TUI_COMPILER = $(COMPILER) $(FLAGS) -DDEBUG -DRESET_FILE='"cd.init"' -s tui_tb
+TUI_SOURCES = tui_tb.v $(OTHER_SOURCES) $(MEMORY_SOURCES)
+.PHONY: tui check-tui watch-mem tui_tb.vvp debug-image
+%.tui.vvp: %.v $(TUI_SOURCES)
+	$(TUI_COMPILER) -o $@ $^
+
+# debug_asm builds a private image from the source open in the Verilog pane.
+debug-image: $(TUI_SOURCES)
+	$(TUI_COMPILER) -grelative-include -o "$$LABCPU_IMAGE" "$$LABCPU_CONTROL_UNIT" $^
 
 tui_tb.vvp: $(CONTROL_UNIT:.v=.tui.vvp)
 	cp $< $@
@@ -51,4 +57,4 @@ check-tui: $(CONTROL_UNIT:.v=.tui.vvp)
 	python3 -B test_tui.py $(CONTROL_UNIT) $(INTERPRETER) $<
 
 watch-mem:
-	python3 ../../../chapters/rhdl/cd-rhdl/watch_mem.py
+	python3 watch_mem.py
