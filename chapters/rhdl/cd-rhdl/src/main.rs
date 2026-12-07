@@ -2,65 +2,99 @@ mod alu;
 mod control_unit;
 mod cpu;
 mod decode_unit;
+mod io_unit;
 mod memory;
 mod prelude;
 mod register;
 mod register_file;
-mod io_unit;
 
 use crate::prelude::*;
-use termion::{
-    event::Key,
-    input::TermRead,
-    raw::IntoRawMode,
-    screen::IntoAlternateScreen
-};
-use std::io::{Write, stdout};
-use std::fs::File;
+use std::collections::HashSet;
+use std::io::{BufWriter, ErrorKind, Write, stdout};
 use std::path::Path;
-
-
+use std::sync::mpsc;
+use termion::{event::Key, input::TermRead, raw::IntoRawMode, screen::IntoAlternateScreen};
 
 // run in an interactive way
 fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
+    let (input, keys) = mpsc::channel();
+    let interrupt = input.clone();
+    ctrlc::set_handler(move || {
+        let _ = interrupt.send(Ok(Key::Ctrl('c')));
+    })
+    .map_err(std::io::Error::other)?;
+
     let mut init = CpuDefault::default();
     for i in 0..8 {
         init.regs[i] = i as u128 + 1;
     }
     init.regs[3] = 420 as u128;
     init.PC = 0;
-    
+
     let (cpu, mut s) = start_cpu_from_file(asm_file, init)?;
     let mut v = vec![];
-    let mut i:usize = 0;
+    let mut i: usize = 0;
     let mut screen = stdout()
-    .into_raw_mode()
-    .unwrap()
-    .into_alternate_screen()
-    .unwrap();
+        .into_raw_mode()
+        .unwrap()
+        .into_alternate_screen()
+        .unwrap();
 
     // print_cd(&s, &o);
-    let stdin = std::io::stdin();
     let mut peek = None;
     let mut peek_buf = 0;
     let mut wait_for_peek = false;
     let mut dump_ram = true;
     let mut continuous_dump = false;
+    let mut traps = false;
+    if std::fs::exists("cd.traps")? {
+        traps = true;
+        continuous_dump = true;
+    }
     let o = step(&cpu, bits(0x0), &mut s);
-    v.push((o,s.clone(),ram(&s)));
+    v.push((o, s.clone(), ram(&s)));
     write!(screen, "{}", termion::clear::All)?;
     write!(screen, "{}", termion::cursor::Goto(1, 1))?;
     screen.flush()?;
-    let help_str = "Press ← → for single clock cycle step, p n for instruction step, d for mem.dump(c for continuous dump) or q; Press /<addr(HEX)><enter> for a peek in ram ";
+    let help_str = "Press ← → for single clock cycle step, p n for instruction step, f s run till halt/reset, d for mem.dump(c for continuous dump) or q; Press /<addr(HEX)><enter> for a peek in ram ";
     write!(screen, "{}(step {}, lookup MA)\r\n", help_str, i);
-    let (o,state,_) = &v[if i >= v.len() {v.len() - 1} else {i}];
+    let (o, state, ram_state) = &v[if i >= v.len() { v.len() - 1 } else { i }];
+    if dump_ram {
+        // Publish a complete frame so the watcher never paints a half-written dump.
+        let mut dump = tempfile::NamedTempFile::new_in(".")?;
+        {
+            let mut writer = BufWriter::new(&mut dump);
+            for value in ram_state {
+                writeln!(writer, "{value:04X}")?;
+            }
+            writer.flush()?;
+        }
+        dump.persist("mem.dump").map_err(|e| e.error)?;
+        if matches!(cu_state(&state), Reset | Decode | Hlt) {
+            // .state specification: first is always program counter
+            std::fs::write("cd.state", format!("{:04X}\n", pc(&state)))?;
+        }
+        if !continuous_dump {
+            dump_ram = false;
+        }
+    }
     let myst = print_cd(state, o, peek);
-    write!(screen, "{}",myst);
-    for key in stdin.keys() {
-        match key.unwrap() {
+    write!(screen, "{}", myst);
+    // Let a signal wake the simulation even while the terminal is waiting for input.
+    std::thread::spawn(move || {
+        for key in std::io::stdin().keys() {
+            if input.send(key).is_err() {
+                return;
+            }
+        }
+        let _ = input.send(Ok(Key::Char('q')));
+    });
+    for key in keys {
+        {}
+        match key? {
             Key::Left => {
                 i = i.saturating_sub(1);
-                let (_,state,_) = &v[i.saturating_sub(1)];
+                let (_, state, _) = &v[i.saturating_sub(1)];
                 peek = control_signals(&state).ma_oe.then_some(ma(&state));
                 peek_buf = peek.unwrap_or(0) & 0x3FF;
                 wait_for_peek = false;
@@ -70,9 +104,9 @@ fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
             Key::Right => {
                 if i == v.len().saturating_sub(1) {
                     let o = step(&cpu, bits(0x0), &mut s);
-                    v.push((o,s.clone(),ram(&s)));
+                    v.push((o, s.clone(), ram(&s)));
                 }
-                let (_,state,_) = &v[i];
+                let (_, state, _) = &v[i];
                 peek = control_signals(&state).ma_oe.then_some(ma(&state));
                 peek_buf = peek.unwrap_or(0) & 0x3FF;
                 wait_for_peek = false;
@@ -80,9 +114,9 @@ fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
                 // write!(screen, "{}",myst);
                 i = i + 1
             }
-            Key::Char('q') => break,
+            Key::Char('q') | Key::Ctrl('c') => break,
             Key::Char('/') => {
-                wait_for_peek=true;
+                wait_for_peek = true;
                 peek_buf = 0;
             }
             Key::Char('n') => {
@@ -92,22 +126,22 @@ fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
                     i = i + 1;
                 }
                 loop {
-                    if steps >= 10000  {
+                    if steps >= 10000 {
                         break;
                     }
                     if i == v.len().saturating_sub(1) {
                         let o = step(&cpu, bits(0x0), &mut s);
-                        v.push((o,s.clone(),ram(&s)));
+                        v.push((o, s.clone(), ram(&s)));
                     }
-                    let (_,state,_) = &v[i];
-                    let (_,state_p,_) = &v[i.saturating_sub(1)];
+                    let (_, state, _) = &v[i];
+                    let (_, state_p, _) = &v[i.saturating_sub(1)];
                     peek = control_signals(&state_p).ma_oe.then_some(ma(&state_p));
-                    if matches!(cu_state(&state), Decode|Reset|Hlt) {
+                    if matches!(cu_state(&state), Decode | Reset | Hlt) {
                         break;
                     }
                     i = i + 1;
                     steps = steps + 1;
-                };
+                }
             }
             Key::Char('p') => {
                 wait_for_peek = false;
@@ -117,10 +151,10 @@ fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
                     if steps >= 10000 {
                         break;
                     }
-                    let (_,state,_) = &v[i];
-                    let (_,state_p,_) = &v[i];
+                    let (_, state, _) = &v[i];
+                    let (_, state_p, _) = &v[i];
                     peek = control_signals(&state_p).ma_oe.then_some(ma(&state_p));
-                    if matches!(cu_state(&state), Decode|Reset|Hlt) {
+                    if matches!(cu_state(&state), Decode | Reset | Hlt) {
                         break;
                     }
                     i = i.saturating_sub(1);
@@ -137,40 +171,130 @@ fn sim_cpu(asm_file: &Path) -> Result<(), RHDLError> {
             Key::Char('c') => {
                 continuous_dump = !continuous_dump;
             }
+            Key::Char('f') => {
+                let mut steps = 0;
+                wait_for_peek = false;
+                if i != v.len().saturating_sub(1) {
+                    i = i + 1;
+                }
+                let vals: HashSet<u128> = match std::fs::read_to_string("cd.traps") {
+                    Ok(s) => s
+                        .lines()
+                        .map(|x| u128::from_str_radix(x, 16).unwrap_or(u128::MAX))
+                        .collect(),
+                    Err(_) => {
+                        traps = false;
+                        HashSet::default()
+                    }
+                };
+                loop {
+                    if steps >= 50000 {
+                        break;
+                    }
+                    if i == v.len().saturating_sub(1) {
+                        let o = step(&cpu, bits(0x0), &mut s);
+                        v.push((o, s.clone(), ram(&s)));
+                    }
+                    let (_, state, _) = &v[i];
+                    let (_, state_p, _) = &v[i.saturating_sub(1)];
+                    peek = control_signals(&state_p).ma_oe.then_some(ma(&state_p));
+                    if traps && matches!(cu_state(&state), Decode) && vals.contains(&pc(&state)) {
+                        break;
+                    }
+                    if matches!(cu_state(&state), Reset | Hlt) {
+                        break;
+                    }
+                    i = i + 1;
+                    steps = steps + 1;
+                }
+            }
+            Key::Char('s') => {
+                wait_for_peek = false;
+                let mut steps = 0;
+                i = i.saturating_sub(1);
+                let vals: HashSet<u128> = match std::fs::read_to_string("cd.traps") {
+                    Ok(s) => s
+                        .lines()
+                        .map(|x| u128::from_str_radix(x, 16).unwrap_or(u128::MAX))
+                        .collect(),
+                    Err(_) => {
+                        traps = false;
+                        HashSet::default()
+                    }
+                };
+                loop {
+                    if steps >= 50000 {
+                        break;
+                    }
+                    let (_, state, _) = &v[i];
+                    let (_, state_p, _) = &v[i];
+                    peek = control_signals(&state_p).ma_oe.then_some(ma(&state_p));
+                    if traps && matches!(cu_state(&state), Decode) && vals.contains(&pc(&state)) {
+                        break;
+                    }
+                    if matches!(cu_state(&state), Reset) {
+                        break;
+                    }
+                    i = i.saturating_sub(1);
+                    steps = steps + 1;
+                }
+            }
             Key::Char('\n') => {
-                wait_for_peek=false;
+                wait_for_peek = false;
                 peek = Some(peek_buf);
-
             }
             _ => {}
         }
-        let dump_step = if i >= v.len() {v.len() - 1} else {i}; 
-        let (o,state,ram_state) = &v[dump_step];
+        let dump_step = if i >= v.len() { v.len() - 1 } else { i };
+        let (o, state, ram_state) = &v[dump_step];
         if dump_ram {
-            let mut file = File::create("mem.dump")?;
-            let ram = ram_state;
-            for value in ram.into_iter() {
-                writeln!(&mut file, "{:04X}", value)?;
+            // Publish a complete frame so the watcher never paints a half-written dump.
+            let mut dump = tempfile::NamedTempFile::new_in(".")?;
+            {
+                let mut writer = BufWriter::new(&mut dump);
+                for value in ram_state {
+                    writeln!(writer, "{value:04X}")?;
+                }
+                writer.flush()?;
             }
-            if !continuous_dump { dump_ram = false; }
+            dump.persist("mem.dump").map_err(|e| e.error)?;
+            if matches!(cu_state(&state), Reset | Decode | Hlt) {
+                // .state specification: first is always program counter
+                std::fs::write("cd.state", format!("{:04X}\n", pc(&state)))?;
+            }
+            if !continuous_dump {
+                dump_ram = false;
+            }
         }
         write!(screen, "{}", termion::clear::All)?;
         write!(screen, "{}", termion::cursor::Goto(1, 1))?;
         screen.flush()?;
-        let peek_str = if let Some(peek) = peek { format!("{:03X}", peek) } else { "????".to_string() };
-        write!(screen, "{}(step {}(dump:{}), lookup {}{})\r\n", help_str, i, dump_step, &peek_str,
-        if wait_for_peek {
-            format!("; next lookup {:03X}, press enter to commit, accepts [0-3FF]", peek_buf)
+        let peek_str = if let Some(peek) = peek {
+            format!("{:03X}", peek)
         } else {
-            "".to_string()
-        })?;
+            "????".to_string()
+        };
+        write!(
+            screen,
+            "{}(step {}(dump:{}), lookup {}{})\r\n",
+            help_str,
+            i,
+            dump_step,
+            &peek_str,
+            if wait_for_peek {
+                format!(
+                    "; next lookup {:03X}, press enter to commit, accepts [0-3FF]",
+                    peek_buf
+                )
+            } else {
+                "".to_string()
+            }
+        )?;
         let myst = print_cd(state, o, peek);
-        write!(screen, "{}",myst);
+        write!(screen, "{}", myst);
     }
-
     Ok(())
 }
-
 
 fn main() {
     // let reg = RegFile::<U16>::default();
@@ -190,7 +314,12 @@ fn main() {
         eprintln!("Usage: cd-rhdl [assembly-file]");
         std::process::exit(2);
     }
-    if let Err(e) = sim_cpu(Path::new(&asm_file)) {
+    let result = sim_cpu(Path::new(&asm_file));
+    let cleanup = match std::fs::remove_file("cd.state") {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    if let Err(e) = result.and(cleanup.map_err(RHDLError::from)) {
         eprintln!("{}", miette_report(e));
         std::process::exit(1);
     }

@@ -5,17 +5,17 @@ use std::collections::{HashMap, HashSet};
 mod codegen;
 mod tokens;
 use codegen::{Instruction, Ir, ParsedStatement, Statement};
-use std::str::FromStr;
-use tokens::*;
 use std::cell::OnceCell;
-
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokens::*;
 
 /// Represents the actions each line of the input file can make
 /// Important for moving the cursor and keeping track of labels
 #[derive(Debug)]
 enum Action {
     SetCursor(usize),
-    PushWord(u16),
+    PushWord(usize, u16),
     PushIr(usize, String, Ir),
     PushLabel(String),
     // Intermediate steps that will eventually be converted to IR
@@ -43,8 +43,9 @@ fn main() {
         .expect("Statement parser regex was tampered with and has syntax errors");
     let equ_parser = Regex::new(r#"^([a-z_][a-z_0-9]*)\s+equ\s+(.*)$"#)
         .expect("Equ parser regex was tampered with and has syntax errors");
-    let pragma_parser = Regex::new(r#"^@pragma\s+(?<key>[a-zA-Z_]+)\(\s*(?<val>[0-9]*)\s*\)\s*(?:;.*)?$"#)
-        .expect("Pragma parser regex was tampered with and has syntax errors");
+    let pragma_parser =
+        Regex::new(r#"^@pragma\s+(?<key>[a-zA-Z_]+)\(\s*(?<val>[0-9]*)\s*\)\s*(?:;.*)?$"#)
+            .expect("Pragma parser regex was tampered with and has syntax errors");
 
     // All code implicitly starts at memory address 0
     let mut cursor: usize = 0;
@@ -55,6 +56,8 @@ fn main() {
     let mut any_error1 = false;
     let mut any_error2 = false;
     let mut any_error3 = false;
+    let error_count = AtomicUsize::new(0);
+    let warn_count = AtomicUsize::new(0);
 
     for (lineno, line) in file.lines().enumerate() {
         let lineno = lineno + 1;
@@ -64,10 +67,12 @@ fn main() {
                     if let Ok(val) = captures["val"].parse::<u8>() {
                         if val > 16 || val == 0 {
                             pragma_error = true;
+                            error_count.fetch_add(1, Ordering::SeqCst);
                             eprintln!("Invalid value '{}' at line {}, requires numeric value greater than 0 and up to 16(included)", val, lineno);
                         } else {
                             if addr_len.set((lineno, val)).is_err() {
                                 pragma_error = true;
+                                error_count.fetch_add(1, Ordering::SeqCst);
                                 let Some((lineno_prev, val_prev)) = addr_len.get() else {
                                     unreachable!("If it errored due to value being set it cannot return none which is tha case of the value being unset");
                                 };
@@ -77,11 +82,13 @@ fn main() {
                         }
                     } else {
                         pragma_error = true;
+                        error_count.fetch_add(1, Ordering::SeqCst);
                         eprintln!("Invalid value '{}' at line {}, requires numeric value greater than 0 and up to 16(included)", &captures["val"], lineno);
                     }
                 }
                 _ => {
                     pragma_error = true;
+                    error_count.fetch_add(1, Ordering::SeqCst);
                     eprintln!("Unsupported pragma: '{}'", line);
                 }
             }
@@ -89,6 +96,12 @@ fn main() {
     }
 
     if pragma_error {
+        let error_count = error_count.load(Ordering::SeqCst);
+        eprintln!(
+            "\nProgram failed to execute due to {} error{}, exiting...",
+            error_count,
+            if error_count == 1 { "" } else { "s" }
+        );
         std::process::exit(1);
     }
 
@@ -125,6 +138,7 @@ fn main() {
                 Ok(Expr::Int(i)) => {
                     if i.is_negative() {
                         eprintln!("Line {}: Negative numbers are not allowed as labels", lineno + 1);
+                        error_count.fetch_add(1, Ordering::SeqCst);
                         any_error1 = true;
                     } else {
                         v.push(Action::SetCursor(i as usize));
@@ -142,11 +156,13 @@ fn main() {
                 if symtable.contains_key(key) {
                     eprintln!("Redefinition of {key} at line {}\n{}", lineno + 1, stmt);
                     any_error1 = true;
+                    error_count.fetch_add(1, Ordering::SeqCst);
                 } else {
                     let _ = c.get(2).expect("Equ parser regex was tampered with and no longer detects definition value properly: {lineno}")
                         .as_str().parse::<isize>()
                         .inspect_err(|_| {
                             any_error1 = true;
+                            error_count.fetch_add(1, Ordering::SeqCst);
                             eprintln!("Cannot convert to integer in expression at {}", lineno + 1)
                         })
                         .map(|x| symtable.insert(key.to_string(), x));
@@ -161,10 +177,11 @@ fn main() {
                     op2: c.get(3).map(|x| x.as_str().to_string()),
                 }));
             } else if let Ok(Expr::Int(x)) = Expr::from_str(stmt) {
-                v.push(Action::PushWord(x as u16));
+                v.push(Action::PushWord(lineno + 1, x as u16));
             } else {
-                eprintln!("Syntax error on line {}: Line should be of either format:\n<MNEMONIC>\n<MNEMONIC> op1\n<MNEMONIC> op1, op2\nwhere the mnemonic is only formed out of letters\n{}", lineno + 1, stmt);
+                eprintln!("Syntax error on line {}:\n{}\nLine should be of either format:\n<MNEMONIC>\n<MNEMONIC> op1\n<MNEMONIC> op1, op\nwhere the mnemonic is only formed out of letters\nThese statements may have the following at the beginning:\n<LABEL>:\nwhere label is only letters, numbers and '_'", lineno + 1, stmt);
                 any_error1 = true;
+                error_count.fetch_add(1, Ordering::SeqCst);
             }
         };
         (!v.is_empty()).then_some(v)
@@ -182,6 +199,7 @@ fn main() {
             Ok(stmt) => Some(Action::ParsedStatement((line, lineno, stmt))),
             Err(e) => {
                 any_error2 = true;
+                error_count.fetch_add(1, Ordering::SeqCst);
                 eprintln!("Error at line {}: {}\n{}", lineno, e, line);
                 None
             }
@@ -195,6 +213,7 @@ fn main() {
             Ok(stmt) => Some(Action::PushIr(lineno, line,stmt)),
             Err(e) => {
                 any_error3 = true;
+                error_count.fetch_add(1, Ordering::SeqCst);
                 eprintln!("Semantic error at line {}: {}\n{}", lineno, e, line);
                 None
             }
@@ -202,6 +221,12 @@ fn main() {
     })
     .collect::<Vec<_>>();
     if any_error1 || any_error2 || any_error3 {
+        let error_count = error_count.load(Ordering::SeqCst);
+        eprintln!(
+            "\nProgram failed to execute due to {} error{}, exiting...",
+            error_count,
+            if error_count == 1 { "" } else { "s" }
+        );
         std::process::exit(1)
     };
     // Name resolution step. We need to know the memory location of each label before we can convert the IR to machine code
@@ -218,7 +243,7 @@ fn main() {
                 cursor += words;
             }
             // The moment you set a cursor, all labels before it are considered to be after the last instruction before cursor change
-            // Exampple: 
+            // Exampple:
             // ```
             // mov a, b
             // after_a: ; This is the memory location right after the instruction mov a, b
@@ -233,7 +258,7 @@ fn main() {
                 cursor = *x;
             }
             // One single word pushed to memory, acts like an instruction in the sense that a label may be placed before it
-            Action::PushWord(_) => {
+            Action::PushWord(_, _) => {
                 for i in label_queue.iter() {
                     symtable.insert(i.to_owned(), cursor as isize);
                 }
@@ -251,15 +276,16 @@ fn main() {
     let mut prev_labels = String::new();
     let mut any_error = false;
     cursor = 0;
-    let (_, addr_len) = addr_len.get_or_init(|| { (0, 9u8) });
+    let (_, addr_len) = addr_len.get_or_init(|| (0, 9u8));
     let max_memory = 1 << addr_len;
     let max_memory_mask = max_memory - 1;
-    println!("{max_memory}");
+
     // The memory we will be writing to. It might also contain comments in mem_instr that are related to the given memory addresses
     let mut mem: Vec<u16> = (0..max_memory).map(|_| 0).collect();
     // May also represent separators between each word
     let mut mem_instr: Vec<String> = (0..max_memory).map(|_| "\n".to_string()).collect();
-    
+    let mut mem_placement: Vec<Option<(usize, String)>> = (0..max_memory).map(|_| None).collect();
+
     for action in statements {
         match action {
             Action::PushIr(lineno, line, ir) => {
@@ -267,14 +293,36 @@ fn main() {
                 match ir.convert_to_instruction(&symtable, cursor) {
                     Err(e) => {
                         any_error = true;
+                        error_count.fetch_add(1, Ordering::SeqCst);
                         eprintln!("Semantic error at line {}: {}\n{}", lineno, e, line)
                     }
                     Ok(instr) => {
+                        let placement = (lineno, line.to_string());
+                        let c = cursor & max_memory_mask;
+                        if let Some((lineno_old, line_old)) = mem_placement[c].take() {
+                            if instr.get_i() != mem[c] {
+                                error_count.fetch_add(1, Ordering::SeqCst);
+                                any_error = true;
+                            } else {
+                                warn_count.fetch_add(1, Ordering::SeqCst);
+                            }
+                            eprintln!("{}Placement conflict at memory address {:04X}:\nOld at line {}: {}\nNew at line {}: {}", if any_error { "" } else { "[Warning] " }, c, lineno_old, line_old, placement.0, placement.1);
+                        }
+                        mem_placement[cursor & max_memory_mask] = Some(placement.clone());
                         mem_instr[cursor & max_memory_mask] = format!(
-                            "{}\n// {line}{}\n",
+                            "{}\n// {}{line}{}\n",
                             prev_labels,
+                            if let Some("-g" | "--beautiful-debug") =
+                                args.get(3).map(|x| x.as_str())
+                            {
+                                format!("\\M{:X}L{}: ", cursor & max_memory_mask, lineno)
+                            } else {
+                                "".to_string()
+                            },
                             // a tribute to cioc's description of my code
-                            if let Some("--beautiful") = args.get(3).map(|x| x.as_str()) {
+                            if let Some("--beautiful" | "--beautiful-debug") =
+                                args.get(3).map(|x| x.as_str())
+                            {
                                 format!(
                                     " (type_opcode_d_mod_reg_rm:{})",
                                     Instruction(instr.get_i())
@@ -287,11 +335,33 @@ fn main() {
                         mem[cursor & max_memory_mask] = instr.get_i();
                         cursor += 1;
                         if let Some(x) = instr.displacement {
+                            let c = cursor & max_memory_mask;
+                            if let Some((lineno_old, line_old)) = mem_placement[c].take() {
+                                if x != mem[c] {
+                                    any_error = true;
+                                    error_count.fetch_add(1, Ordering::SeqCst);
+                                } else {
+                                    warn_count.fetch_add(1, Ordering::SeqCst);
+                                }
+                                eprintln!("{}Placement conflict at memory address {:04X}:\nOld at line {}: {}\nNew at line {}: {}", if any_error { "" } else { "[Warning] " }, c, lineno_old, line_old, placement.0, placement.1);
+                            }
+                            mem_placement[cursor & max_memory_mask] = Some(placement.clone());
                             mem_instr[cursor & max_memory_mask] = " ".to_string(); // Space instead of newline to see which words are part of the same instruction
                             mem[cursor & max_memory_mask] = x;
                             cursor += 1;
                         }
                         if let Some(x) = instr.imm {
+                            let c = cursor & max_memory_mask;
+                            if let Some((lineno_old, line_old)) = mem_placement[c].take() {
+                                if x != mem[c] {
+                                    any_error = true;
+                                    error_count.fetch_add(1, Ordering::SeqCst);
+                                } else {
+                                    warn_count.fetch_add(1, Ordering::SeqCst);
+                                }
+                                eprintln!("{}Placement conflict at memory address {:04X}:\nOld at line {}: {}\nNew at line {}: {}", if any_error { "" } else { "[Warning] " }, c, lineno_old, line_old, placement.0, placement.1);
+                            }
+                            mem_placement[cursor & max_memory_mask] = Some(placement.clone());
                             mem_instr[cursor & max_memory_mask] = " ".to_string(); // Space instead of newline to see which words are part of the same instruction
                             mem[cursor & max_memory_mask] = x;
                             cursor += 1;
@@ -304,20 +374,47 @@ fn main() {
                 prev_labels.push_str(format!("\n// {x}:").as_str());
             }
             // Analogue step to PushWord in label resolution step, but this time for consuming the comments generated by them
-            Action::PushWord(x) => {
+            Action::PushWord(lineno, x) => {
+                let placement = (0, format!("{:#04X}", x));
+                let c = cursor & max_memory_mask;
+                if let Some((lineno_old, line_old)) = mem_placement[c].take() {
+                    if x != mem[c] {
+                        any_error = true;
+                        error_count.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        warn_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    eprintln!("{}Placement conflict at memory address {:04X}:\nOld at line {}: {}\nNew at line {}: {}", if any_error { "" } else { "[Warning] " }, c, lineno_old, line_old, lineno, placement.1);
+                }
+                mem_placement[cursor & max_memory_mask] = Some(placement.clone());
                 mem[cursor & max_memory_mask] = x;
-                mem_instr[cursor & max_memory_mask] = if prev_labels.is_empty() { "\n".to_string() } else { prev_labels.clone() };
+                mem_instr[cursor & max_memory_mask] = if prev_labels.is_empty() {
+                    "\n".to_string()
+                } else {
+                    prev_labels.clone() + "\n"
+                };
+                prev_labels.clear();
                 cursor += 1;
             }
             // Analogue step to SetCursor in label resolution step, but this time for consuming the comments generated by them
             Action::SetCursor(x) => {
-                mem_instr[cursor & max_memory_mask] = if prev_labels.is_empty() { "\n".to_string() } else { prev_labels.clone() };
+                mem_instr[cursor & max_memory_mask] = if prev_labels.is_empty() {
+                    "\n".to_string()
+                } else {
+                    prev_labels.clone()
+                };
                 cursor = x;
             }
             _ => {}
         }
     }
     if any_error {
+        let error_count = error_count.load(Ordering::SeqCst);
+        eprintln!(
+            "\nProgram failed to execute due to {} error{}, exiting...",
+            error_count,
+            if error_count == 1 { "" } else { "s" }
+        );
         std::process::exit(1)
     };
     // Write the memory addresses and the comments associated with them
@@ -342,5 +439,14 @@ fn main() {
     // First char is always a \n
     if std::fs::write(args[2].clone(), &statements[1..]).is_err() {
         eprintln!("Error writing to {}", args[2].clone());
+    }
+
+    let warnings = warn_count.load(Ordering::SeqCst);
+    if warnings > 0 {
+        eprintln!(
+            "\nProgram finished successfully but with {} warning{}...",
+            warnings,
+            if warnings > 1 { "s" } else { "" }
+        );
     }
 }
