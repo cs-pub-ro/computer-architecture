@@ -1,5 +1,8 @@
 local api, uv = vim.api, vim.uv
 local dir = vim.env.CD_WATCH_DIR
+if vim.env.LABCPU_SESSION then
+	vim.opt.backupdir = {dir .. "//"}
+end
 local source = vim.fs.abspath(vim.fn.argv(0))
 local buf = vim.fn.bufnr(source)
 local ns = api.nvim_create_namespace("cd.state")
@@ -119,7 +122,7 @@ local function show(line)
 	vim.cmd.redraw()
 end
 
-local function refresh(startup, renamed)
+local function refresh(renamed)
 	if not api.nvim_buf_is_loaded(buf) then
 		return
 	end
@@ -144,7 +147,7 @@ local function refresh(startup, renamed)
 	state:close()
 	if renamed or not present then
 		present = true
-		local lines = startup and load_map() or {}
+		local lines = load_map()
 		if not next(lines) then
 			lines = assemble_map()
 		end
@@ -165,7 +168,7 @@ assert(watch:start(
 			return vim.notify(err, vim.log.levels.ERROR)
 		end
 		if name == "cd.state" or not name then
-			refresh(false, events.rename)
+			refresh(events.rename)
 		end
 	end)
 ))
@@ -182,7 +185,7 @@ api.nvim_create_autocmd("VimLeavePre", {
 	once = true,
 	callback = function()
 		watch:close()
-		assert(uv.fs_unlink(traps))
+		uv.fs_unlink(traps)
 	end,
 })
-refresh(true)
+refresh(false)

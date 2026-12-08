@@ -1,48 +1,14 @@
 #!/usr/bin/env python3
-import argparse
-import os
 from pathlib import Path
-import subprocess
-import sys
 
-from watch_mem import add_region_options
+from debug_window import debug_args, open_window
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Open the simulator, assembly watch and memory watch in a new tmux window.")
-    parser.add_argument("asm", type=Path, help="assembly source file")
-    add_region_options(parser)
-    args = parser.parse_args()
-    if not args.asm.is_file() or not os.access(args.asm, os.R_OK):
-        parser.error(f"cannot read assembly file {args.asm}")
-    if not os.environ.get("TMUX"):
-        parser.error("run inside tmux to open a debug window")
-
-    asm = args.asm.resolve()
-    tools_dir = Path(__file__).resolve().parent
-    cwd = os.getcwd()
+if __name__ == "__main__":
+    args = debug_args("Open the simulator, assembly watch and memory watch in a new tmux window.")
     # The pane's shell receives SIGHUP even between simulator runs.
     simulator = """
         trap 'rm -f -- cd.state mem.dump; exit' HUP TERM
         while :; do cd-rhdl "$1"; sleep 1; done
     """
-    sim = subprocess.check_output(["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", cwd,
-                                   "-n", f"debug {asm.name}", "sh", "-c", simulator, "sh", asm], text=True).strip()
-    try:
-        height = int(subprocess.check_output(["tmux", "display-message", "-p", "-t", sim, "#{pane_height}"]))
-        subprocess.run(["tmux", "split-window", "-hd", "-l", "40%", "-t", sim, "-c", cwd,
-                        tools_dir / "watch_asm", asm], check=True)
-        memory = [sys.executable, tools_dir / "watch_mem.py", "--focus", f"{args.focus.start:X}-{args.focus[-1]:X}"]
-        for name in ("stack", "data"):
-            region = getattr(args, f"{name}_region")
-            memory.extend([f"--{name}-region", f"{region[0]:X}-{region[-1]:X}",
-                           f"--{name}-color", getattr(args, f"{name}_color")])
-        subprocess.run(["tmux", "split-window", "-vd", "-l", str(height * 28 // 100 + 7),
-                        "-t", sim, "-c", cwd, *memory], check=True)
-    except (ValueError, subprocess.CalledProcessError):
-        subprocess.run(["tmux", "kill-window", "-t", sim])
-        raise
-
-
-if __name__ == "__main__":
-    main()
+    open_window(args, Path.cwd(), ["sh", "-c", simulator, "sh", args.asm])

@@ -44,9 +44,9 @@ def add_region_options(parser):
 def format_dump(data, width=80, focus=range(0x1000)):
     words = data.split()
     if len(words) > 0x1000 or any(
-        re.fullmatch(r"[0-9a-fA-F]{4}", word) is None for word in words
+        re.fullmatch(r"[0-9a-fA-FxXzZ]{4}", word) is None for word in words
     ):
-        raise ValueError("expected up to 4096 four-digit hex words")
+        raise ValueError("expected up to 4096 four-digit hex words (including Verilog X/Z)")
     if words and focus.start >= len(words):
         return f"No dumped words in {focus.start:03X}-{focus[-1]:03X}"
     entries = [f"{address:03X}: {word.upper()}"
@@ -98,7 +98,7 @@ def highlight_line(line, highlighted, instruction=None, stack_region=hex_region(
         return f"{entry[1]}{entry[2]}\033[{color}m{entry[3]}\033[39m"
 
     return re.sub(
-        r"(^|  )([0-9A-F]{3}: )([0-9A-F]{1,4})(?=  |$)",
+        r"(^|  )([0-9A-F]{3}: )([0-9A-FXZ]{4})(?=  |$)",
         color_word,
         line,
     )
