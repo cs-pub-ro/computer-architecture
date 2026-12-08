@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 <assembly-file>" >&2
+    exit 2
+fi
+export CD_WATCH_DIR="$PWD"
+CD_WATCH_CONFIG=$(dirname "$(realpath "$0")")/watch_asm.lua
+export CD_WATCH_CONFIG
+exec nvim -c 'lua dofile(vim.env.CD_WATCH_CONFIG)' -- "$(realpath -- "$1")"

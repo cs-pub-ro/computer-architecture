@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+LABCPU = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(LABCPU.parents[2] / "chapters/rhdl/cd-rhdl"))
+from debug_window import debug_args, open_window
+
+
+if __name__ == "__main__":
+    args = debug_args("Debug a LabCPU program in four tmux panes.", LABCPU / "control_unit.v")
+    session = Path(tempfile.mkdtemp(prefix="labcpu-", dir="/tmp"))
+    try:
+        (session / "cd.traps").touch()
+        simulator = """
+            lab=$1 asm=$2 python=$3 session=$4
+            export LABCPU_CONTROL_UNIT="$5" LABCPU_IMAGE="$session/tui.vvp"
+            export LABCPU_SESSION="$session" TMPDIR="$session" PYTHONDONTWRITEBYTECODE=1
+            trap 'exit' HUP TERM
+            trap 'rm -rf -- "$session"' EXIT
+            while :; do
+                rm -f -- restart.request
+                if make -C "$lab" debug-image &&
+                   didasm "$asm" cram.new --beautiful-debug && test -s cram.new &&
+                   mv cram.new cram.data &&
+                   "$python" "$lab/tui.py" "$LABCPU_CONTROL_UNIT" vvp "$LABCPU_IMAGE"; then
+                    sleep 1
+                else
+                    echo 'Fix the error and press Enter to retry.'
+                    if [ ! -e restart.request ]; then read -r answer || exit; fi
+                fi
+                export LABCPU_RESTART=1
+            done
+        """
+        open_window(args, session, ["sh", "-c", simulator, "sh", LABCPU, args.asm,
+                                    sys.executable, session, args.control_unit], control_watch=LABCPU / "watch_control.lua")
+    except BaseException:
+        shutil.rmtree(session, ignore_errors=True)
+        raise
